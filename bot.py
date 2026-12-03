@@ -8,6 +8,8 @@ import sqlite3
 import logging
 from datetime import datetime, date
 from calendar import monthrange
+import urllib.request
+import json
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
@@ -25,6 +27,7 @@ DB_PATH = os.getenv('DB_PATH', 'finance.db')
 
 # Стани розмови
 CHOOSING_TYPE, CHOOSING_CATEGORY, ENTERING_AMOUNT, ENTERING_NOTE = range(4)
+INVEST_CHOOSING, INVEST_ENTERING = range(4, 6)
 
 EXPENSE_CATEGORIES = [
     ('🍕 Їжа', 'food'),
@@ -52,6 +55,35 @@ CREDIT_TYPES = [
     ('🟡 ПУМБ', 'pumb'),
     ('🟢 Розтермінування', 'installment'),
 ]
+
+INVEST_ASSETS = [
+    ('₿ BTC', 'btc', 'USD'),
+    ('Ξ ETH', 'eth', 'USD'),
+    ('💶 Євро', 'eur', 'EUR'),
+    ('🏢 Inzhur', 'inzhur', 'UAH'),
+]
+
+def fetch_prices():
+    """Отримує ціни BTC, ETH та курс EUR/UAH."""
+    result = {}
+    try:
+        url = 'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum&vs_currencies=usd'
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read())
+        result['btc'] = data['bitcoin']['usd']
+        result['eth'] = data['ethereum']['usd']
+    except Exception:
+        pass
+    try:
+        url2 = 'https://api.frankfurter.app/latest?from=EUR&to=UAH'
+        req2 = urllib.request.Request(url2, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req2, timeout=5) as r2:
+            data2 = json.loads(r2.read())
+        result['eur_uah'] = data2['rates']['UAH']
+    except Exception:
+        pass
+    return result
 
 CATEGORY_LABELS = {
     'food': '🍕 Їжа',
@@ -97,6 +129,18 @@ def init_db():
             name TEXT NOT NULL,
             key TEXT NOT NULL,
             balance REAL NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS investments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            asset_key TEXT NOT NULL,
+            asset_name TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            amount REAL NOT NULL,
+            prev_amount REAL,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
@@ -166,6 +210,33 @@ def init_default_debts(user_id):
     conn.commit()
     conn.close()
 
+def get_investments(user_id):
+    conn = get_conn()
+    rows = conn.execute(
+        'SELECT asset_key, asset_name, currency, amount, prev_amount, updated_at FROM investments WHERE user_id=?',
+        (user_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+def update_investment(user_id, asset_key, asset_name, currency, new_amount):
+    conn = get_conn()
+    existing = conn.execute(
+        'SELECT amount FROM investments WHERE user_id=? AND asset_key=?', (user_id, asset_key)
+    ).fetchone()
+    if existing:
+        conn.execute(
+            'UPDATE investments SET prev_amount=amount, amount=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=? AND asset_key=?',
+            (new_amount, user_id, asset_key)
+        )
+    else:
+        conn.execute(
+            'INSERT INTO investments (user_id, asset_key, asset_name, currency, amount, prev_amount) VALUES (?,?,?,?,?,?)',
+            (user_id, asset_key, asset_name, currency, new_amount, None)
+        )
+    conn.commit()
+    conn.close()
+
 # ─── Клавіатури ──────────────────────────────────────────────
 
 def main_menu_keyboard():
@@ -177,6 +248,7 @@ def main_menu_keyboard():
          InlineKeyboardButton('💼 Баланс', callback_data='balance')],
         [InlineKeyboardButton('🏦 Мої борги', callback_data='debts'),
          InlineKeyboardButton('✏️ Оновити борг', callback_data='update_debt')],
+        [InlineKeyboardButton('💹 Інвестиції', callback_data='investments')],
     ])
 
 def categories_keyboard(categories):
@@ -194,6 +266,13 @@ def categories_keyboard(categories):
 
 def cancel_keyboard():
     return InlineKeyboardMarkup([[InlineKeyboardButton('❌ Скасувати', callback_data='cancel')]])
+
+def invest_assets_keyboard():
+    rows = []
+    for label, key, _ in INVEST_ASSETS:
+        rows.append([InlineKeyboardButton(f'✏️ {label}', callback_data=f'inv_{key}')])
+    rows.append([InlineKeyboardButton('❌ Скасувати', callback_data='cancel')])
+    return InlineKeyboardMarkup(rows)
 
 # ─── Команди ─────────────────────────────────────────────────
 
@@ -292,7 +371,6 @@ async def _save_transaction(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
     add_transaction(user_id, tx_type, category, amount, note)
 
-    # Якщо це кредит — зменшуємо борг
     if tx_type == 'credit':
         conn = get_conn()
         debt = conn.execute('SELECT balance FROM debts WHERE user_id=? AND key=?',
@@ -421,6 +499,139 @@ async def update_debt_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['action'] = 'update_debt'
     return CHOOSING_CATEGORY
 
+# ─── Інвестиції ──────────────────────────────────────────────
+
+async def show_investments(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer('Завантажую ціни...')
+    user_id = update.effective_user.id
+    invests = get_investments(user_id)
+    inv_map = {r[0]: r for r in invests}
+
+    prices = fetch_prices()
+    errors = []
+    if 'btc' not in prices:
+        errors.append('крипто')
+    if 'eur_uah' not in prices:
+        errors.append('EUR/UAH')
+    price_note = f'\n⚠️ _Не вдалось отримати курс: {", ".join(errors)}_' if errors else ''
+
+    msg = '💹 *Мої інвестиції*\n\n'
+
+    for label, key, currency in INVEST_ASSETS:
+        if key in inv_map:
+            _, name, cur, qty, prev_qty, updated = inv_map[key]
+            if key in ('btc', 'eth') and 'btc' in prices:
+                price = prices[key]
+                value = qty * price
+                sym_qty = '₿' if key == 'btc' else 'Ξ'
+                msg += f'{label}: *${value:,.2f}*\n'
+                msg += f'  {sym_qty} {qty} × ${price:,.0f}\n'
+                if prev_qty is not None and prev_qty != qty:
+                    prev_val = prev_qty * price
+                    diff = value - prev_val
+                    sign = '+' if diff >= 0 else ''
+                    arrow = '📈' if diff >= 0 else '📉'
+                    msg += f'  {arrow} {sign}${diff:,.2f} з моменту зміни\n'
+            elif key == 'eur':
+                msg += f'{label}: *€{qty:,.2f}*\n'
+                if 'eur_uah' in prices:
+                    uah = qty * prices['eur_uah']
+                    msg += f'  ≈ ₴{uah:,.0f} (курс {prices["eur_uah"]:.1f})\n'
+            elif key == 'inzhur':
+                msg += f'{label}: *₴{qty:,.2f}*\n'
+                updated_short = updated[:10] if updated else ''
+                msg += f'  _оновлено {updated_short}_\n'
+            msg += '\n'
+        else:
+            msg += f'{label}: —\n_(введи суму)_\n\n'
+
+    msg += price_note
+
+    await query.edit_message_text(
+        msg, parse_mode='Markdown',
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton('🔄 Оновити ціни', callback_data='investments'),
+             InlineKeyboardButton('✏️ Змінити кількість', callback_data='invest_update')],
+            [InlineKeyboardButton('🔙 Меню', callback_data='back_menu')],
+        ])
+    )
+
+async def invest_update_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        '💹 Який актив оновити?',
+        reply_markup=invest_assets_keyboard()
+    )
+    return INVEST_CHOOSING
+
+async def invest_choose_asset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    asset_key = query.data.replace('inv_', '')
+    asset_info = next((a for a in INVEST_ASSETS if a[1] == asset_key), None)
+    if not asset_info:
+        return ConversationHandler.END
+    context.user_data['inv_key'] = asset_key
+    context.user_data['inv_name'] = asset_info[0]
+    context.user_data['inv_currency'] = asset_info[2]
+    if asset_key == 'btc':
+        hint = 'Введи кількість BTC (наприклад: 0.0005):'
+    elif asset_key == 'eth':
+        hint = 'Введи кількість ETH (наприклад: 0.01):'
+    elif asset_key == 'eur':
+        hint = 'Введи суму в євро (наприклад: 350):'
+    else:
+        hint = 'Введи поточну вартість у ₴ (наприклад: 2500):'
+    await query.edit_message_text(
+        f'💹 {asset_info[0]}\n\n{hint}',
+        reply_markup=cancel_keyboard()
+    )
+    return INVEST_ENTERING
+
+async def invest_enter_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.replace(',', '.').strip()
+    try:
+        amount = float(text)
+        if amount < 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            '⚠️ Введи коректну суму, наприклад: 125.50',
+            reply_markup=cancel_keyboard()
+        )
+        return INVEST_ENTERING
+
+    user_id = update.effective_user.id
+    key = context.user_data['inv_key']
+    name = context.user_data['inv_name']
+    currency = context.user_data['inv_currency']
+    sym = '$' if currency == 'USD' else '₴'
+
+    # Перевіримо попереднє значення для показу зміни
+    prev_data = get_investments(user_id)
+    prev_map = {r[0]: r for r in prev_data}
+    prev_amount = prev_map[key][3] if key in prev_map else None
+
+    update_investment(user_id, key, name, currency, amount)
+
+    msg = f'✅ {name} оновлено: *{sym}{amount:,.2f}*'
+    if prev_amount is not None:
+        diff = amount - prev_amount
+        sign = '+' if diff >= 0 else ''
+        arrow = '📈' if diff >= 0 else '📉'
+        msg += f'\n{arrow} Зміна: {sign}{sym}{diff:,.2f}'
+
+    await update.message.reply_text(msg, parse_mode='Markdown', reply_markup=main_menu_keyboard())
+    context.user_data.clear()
+    return ConversationHandler.END
+
+async def back_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text('Головне меню 👇', reply_markup=main_menu_keyboard())
+
 # ─── Нагадування ─────────────────────────────────────────────
 
 async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
@@ -433,7 +644,6 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE):
 
 async def setup_reminder(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    # Щодня о 20:00
     context.job_queue.run_daily(
         send_reminder,
         time=datetime.strptime('20:00', '%H:%M').time(),
@@ -476,13 +686,33 @@ def main():
         fallbacks=[CallbackQueryHandler(cancel, pattern='^cancel$')],
     )
 
+    invest_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(invest_update_start, pattern='^invest_update$'),
+        ],
+        states={
+            INVEST_CHOOSING: [
+                CallbackQueryHandler(invest_choose_asset, pattern='^inv_'),
+                CallbackQueryHandler(cancel, pattern='^cancel$'),
+            ],
+            INVEST_ENTERING: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, invest_enter_amount),
+                CallbackQueryHandler(cancel, pattern='^cancel$'),
+            ],
+        },
+        fallbacks=[CallbackQueryHandler(cancel, pattern='^cancel$')],
+    )
+
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CommandHandler('menu', menu))
     app.add_handler(CommandHandler('reminder', setup_reminder))
     app.add_handler(conv_handler)
+    app.add_handler(invest_handler)
     app.add_handler(CallbackQueryHandler(show_stats, pattern='^stats$'))
     app.add_handler(CallbackQueryHandler(show_balance, pattern='^balance$'))
     app.add_handler(CallbackQueryHandler(show_debts, pattern='^debts$'))
+    app.add_handler(CallbackQueryHandler(show_investments, pattern='^investments$'))
+    app.add_handler(CallbackQueryHandler(back_menu, pattern='^back_menu$'))
 
     logger.info('Бот запущено ✅')
     app.run_polling(allowed_updates=Update.ALL_TYPES)
