@@ -54,6 +54,9 @@ INCOME_CATEGORIES = [
 CREDIT_TYPES = [
     ('🔴 Monobank', 'mono'),
     ('🟡 ПУМБ', 'pumb'),
+    ('🔵 PrivatBank', 'privat'),
+    ('🟠 Райффайзен', 'raiff'),
+    ('🟣 Банк Восток', 'vostok'),
     ('🟢 Розтермінування', 'installment'),
 ]
 
@@ -69,6 +72,8 @@ DEFAULT_ACCOUNTS = [
     ('mono',   '💳 Monobank'),
     ('pumb',   '💳 ПУМБ'),
     ('privat', '💳 PrivatBank'),
+    ('raiff',  '💳 Райффайзен'),
+    ('vostok', '💳 Банк Восток'),
 ]
 
 CATEGORY_LABELS = {
@@ -77,7 +82,8 @@ CATEGORY_LABELS = {
     'subscriptions': '📱 Підписки', 'credit': '💳 Кредит', 'savings': '🏦 Накопичення',
     'other': '❓ Інше', 'salary': '💰 Зарплата', 'freelance': '💼 Фриланс',
     'investments': '📈 Інвестиції', 'gift': '🎁 Подарунок',
-    'mono': '🔴 Monobank', 'pumb': '🟡 ПУМБ', 'installment': '🟢 Розтермінування',
+    'mono': '🔴 Monobank', 'pumb': '🟡 ПУМБ', 'privat': '🔵 PrivatBank',
+    'raiff': '🟠 Райффайзен', 'vostok': '🟣 Банк Восток', 'installment': '🟢 Розтермінування',
 }
 
 # ─── Ціни (крипто / EUR) ──────────────────────────────────────
@@ -187,7 +193,11 @@ def set_debt(user_id, name, key, balance):
     conn.commit(); conn.close()
 
 def init_default_debts(user_id):
-    defaults = [('Monobank', 'mono', 57000), ('ПУМБ', 'pumb', 32501), ('Розтермінування', 'installment', 7601)]
+    defaults = [
+        ('Monobank', 'mono', 57000), ('ПУМБ', 'pumb', 32501),
+        ('PrivatBank', 'privat', 0), ('Райффайзен', 'raiff', 0),
+        ('Банк Восток', 'vostok', 0), ('Розтермінування', 'installment', 7601),
+    ]
     conn = get_conn()
     for name, key, balance in defaults:
         if not conn.execute('SELECT id FROM debts WHERE user_id=? AND key=?', (user_id, key)).fetchone():
@@ -406,7 +416,8 @@ async def enter_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Оновлення боргу
     if action == 'update_debt':
         key = context.user_data.get('tx_category')
-        names = {'mono': 'Monobank', 'pumb': 'ПУМБ', 'installment': 'Розтермінування'}
+        names = {'mono': 'Monobank', 'pumb': 'ПУМБ', 'privat': 'PrivatBank',
+                 'raiff': 'Райффайзен', 'vostok': 'Банк Восток', 'installment': 'Розтермінування'}
         set_debt(user_id, names.get(key, key), key, amount)
         label = CATEGORY_LABELS.get(key, key)
         await update.message.reply_text(
