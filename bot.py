@@ -76,13 +76,22 @@ def fetch_prices():
     except Exception:
         pass
     try:
-        url2 = 'https://api.frankfurter.app/latest?from=EUR&to=UAH'
+        url2 = 'https://api.coingecko.com/api/v3/simple/price?ids=euro&vs_currencies=uah'
         req2 = urllib.request.Request(url2, headers={'User-Agent': 'Mozilla/5.0'})
         with urllib.request.urlopen(req2, timeout=5) as r2:
             data2 = json.loads(r2.read())
-        result['eur_uah'] = data2['rates']['UAH']
+        result['eur_uah'] = data2['euro']['uah']
     except Exception:
         pass
+    if 'eur_uah' not in result:
+        try:
+            url3 = 'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/eur.json'
+            req3 = urllib.request.Request(url3, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req3, timeout=5) as r3:
+                data3 = json.loads(r3.read())
+            result['eur_uah'] = data3['eur']['uah']
+        except Exception:
+            pass
     return result
 
 CATEGORY_LABELS = {
