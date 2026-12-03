@@ -28,6 +28,7 @@ DB_PATH = os.getenv('DB_PATH', 'finance.db')
 CHOOSING_CATEGORY, CHOOSING_ACCOUNT, ENTERING_AMOUNT, ENTERING_NOTE = range(4)
 INVEST_CHOOSING, INVEST_ENTERING = range(4, 6)
 TRANSFER_FROM, TRANSFER_TO, TRANSFER_AMOUNT = range(6, 9)
+BALANCE_NEXT = 9
 
 # ─── Категорії ───────────────────────────────────────────────
 EXPENSE_CATEGORIES = [
@@ -350,9 +351,68 @@ async def set_account_balance_start(update: Update, context: ContextTypes.DEFAUL
     query = update.callback_query; await query.answer()
     user_id = update.effective_user.id
     accounts = get_accounts(user_id)
-    context.user_data['action'] = 'set_balance'
-    await query.edit_message_text('💳 Для якого рахунку встановити баланс?', reply_markup=accounts_keyboard(accounts))
-    return CHOOSING_ACCOUNT
+    context.user_data['bal_accounts'] = [(k, n) for k, n, b in accounts]
+    context.user_data['bal_index'] = 0
+    context.user_data['bal_results'] = {}
+    key, name = accounts[0][0], accounts[0][1]
+    total = len(accounts)
+    await query.edit_message_text(
+        f'💳 Встановлення балансів\n\n*1/{total}: {name}*\n\nВведи суму (₴) або /skip щоб пропустити:',
+        parse_mode='Markdown', reply_markup=cancel_keyboard()
+    )
+    return BALANCE_NEXT
+
+async def _balance_save_and_next(update: Update, context: ContextTypes.DEFAULT_TYPE, amount=None):
+    user_id = update.effective_user.id
+    accounts = context.user_data['bal_accounts']
+    idx = context.user_data['bal_index']
+    key, name = accounts[idx]
+
+    if amount is not None:
+        set_account_balance(user_id, key, amount)
+        context.user_data['bal_results'][name] = amount
+
+    idx += 1
+    context.user_data['bal_index'] = idx
+
+    if idx >= len(accounts):
+        results = context.user_data.get('bal_results', {})
+        if results:
+            msg = '✅ Баланси встановлено!\n\n'
+            for acc_n, amt in results.items():
+                msg += f'  {acc_n}: *{amt:,.0f} ₴*\n'
+        else:
+            msg = '✅ Баланси не змінено.'
+        await update.message.reply_text(msg, parse_mode='Markdown', reply_markup=main_menu_keyboard())
+        context.user_data.clear(); return ConversationHandler.END
+
+    total = len(accounts)
+    nkey, nname = accounts[idx]
+    await update.message.reply_text(
+        f'*{idx+1}/{total}: {nname}*\n\nВведи суму (₴) або /skip:',
+        parse_mode='Markdown', reply_markup=cancel_keyboard()
+    )
+    return BALANCE_NEXT
+
+async def balance_next_enter(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.replace(',', '.').strip()
+    try:
+        amount = float(text)
+        if amount < 0: raise ValueError
+    except ValueError:
+        accounts = context.user_data['bal_accounts']
+        idx = context.user_data['bal_index']
+        total = len(accounts)
+        name = accounts[idx][1]
+        await update.message.reply_text(
+            f'⚠️ Введи число, наприклад: 1500\n\n*{idx+1}/{total}: {name}*',
+            parse_mode='Markdown', reply_markup=cancel_keyboard()
+        )
+        return BALANCE_NEXT
+    return await _balance_save_and_next(update, context, amount)
+
+async def balance_next_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _balance_save_and_next(update, context, None)
 
 async def choose_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query; await query.answer()
@@ -384,14 +444,6 @@ async def choose_account(update: Update, context: ContextTypes.DEFAULT_TYPE):
     accounts = get_accounts(user_id)
     name = acc_name(accounts, account_key)
 
-    # Встановлення балансу рахунку
-    if context.user_data.get('action') == 'set_balance':
-        await query.edit_message_text(
-            f'💳 {name}\n\nВведи поточний баланс (₴):',
-            reply_markup=cancel_keyboard()
-        )
-        return ENTERING_AMOUNT
-
     category = context.user_data.get('tx_category', '')
     label = CATEGORY_LABELS.get(category, category)
     await query.edit_message_text(
@@ -422,18 +474,6 @@ async def enter_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label = CATEGORY_LABELS.get(key, key)
         await update.message.reply_text(
             f'✅ Борг оновлено!\n\n{label}: *{amount:,.0f} ₴*',
-            parse_mode='Markdown', reply_markup=main_menu_keyboard()
-        )
-        context.user_data.clear(); return ConversationHandler.END
-
-    # Встановлення балансу рахунку
-    if action == 'set_balance':
-        account_key = context.user_data.get('tx_account')
-        set_account_balance(user_id, account_key, amount)
-        accounts = get_accounts(user_id)
-        name = acc_name(accounts, account_key)
-        await update.message.reply_text(
-            f'✅ Баланс встановлено!\n\n{name}: *{amount:,.0f} ₴*',
             parse_mode='Markdown', reply_markup=main_menu_keyboard()
         )
         context.user_data.clear(); return ConversationHandler.END
@@ -771,6 +811,11 @@ def main():
             ENTERING_NOTE: [
                 CommandHandler('skip', skip_note),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, enter_note),
+                CallbackQueryHandler(cancel, pattern='^cancel$'),
+            ],
+            BALANCE_NEXT: [
+                CommandHandler('skip', balance_next_skip),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, balance_next_enter),
                 CallbackQueryHandler(cancel, pattern='^cancel$'),
             ],
         },
